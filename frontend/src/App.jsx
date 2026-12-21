@@ -44,12 +44,23 @@ function Panel({ title, output, turn, className = '' }) {
 export default function App() {
   const [state, dispatch] = useReducer(reducer, initialState)
   const [prompt, setPrompt] = useState('')
+  const [apiKey, setApiKey] = useState('') // kept in memory only, never stored
   const abort = useRef(null)
+  const sessionKey = useRef('') // the key that created the current session
 
   async function submit(event) {
     event.preventDefault()
     const task = prompt.trim()
     if (!task || state.running) return
+
+    // A session only works with the key that created it.
+    const key = apiKey.trim()
+    let { sessionId } = state
+    if (sessionId && key !== sessionKey.current) {
+      dispatch({ type: 'reset' })
+      sessionId = null
+    }
+    sessionKey.current = key
 
     const controller = new AbortController()
     abort.current = controller
@@ -60,7 +71,8 @@ export default function App() {
     try {
       await runTask({
         prompt: task,
-        sessionId: state.sessionId,
+        sessionId,
+        apiKey: key,
         signal: controller.signal,
         onMessage: (message) => {
           if (message.type === 'done' || message.type === 'error') ended = true
@@ -79,21 +91,34 @@ export default function App() {
 
   return (
     <main className="mx-auto max-w-7xl space-y-6 p-6">
-      <header className="flex items-center justify-between gap-4">
+      <header className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold">SDLC Multi-Agent Console</h1>
           <p className="text-sm text-slate-400">
             {state.sessionId ? `Session ${state.sessionId}` : 'No session yet'}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => dispatch({ type: 'reset' })}
-          disabled={state.running}
-          className="rounded-lg border border-slate-700 px-4 py-2 text-sm hover:bg-slate-800 disabled:opacity-40"
-        >
-          New session
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <input
+            type="password"
+            value={apiKey}
+            onChange={(event) => setApiKey(event.target.value)}
+            disabled={state.running}
+            autoComplete="off"
+            spellCheck={false}
+            aria-label="Anthropic API key"
+            placeholder="Anthropic API key"
+            className="w-64 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none disabled:opacity-40"
+          />
+          <button
+            type="button"
+            onClick={() => dispatch({ type: 'reset' })}
+            disabled={state.running}
+            className="rounded-lg border border-slate-700 px-4 py-2 text-sm hover:bg-slate-800 disabled:opacity-40"
+          >
+            New session
+          </button>
+        </div>
       </header>
 
       <form onSubmit={submit} className="space-y-3">

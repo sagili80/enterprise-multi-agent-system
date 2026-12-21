@@ -1,4 +1,4 @@
-const API_URL = import.meta.env?.VITE_API_URL ?? 'http://127.0.0.1:8000'
+const API_URL = (import.meta.env?.VITE_API_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '')
 
 /** Split buffered SSE text into parsed messages and the unfinished remainder. */
 export function parseSSE(buffer) {
@@ -11,10 +11,13 @@ export function parseSSE(buffer) {
 }
 
 /** POST a task to /run and call onMessage for every event the server streams. */
-export async function runTask({ prompt, sessionId, signal, onMessage }) {
+export async function runTask({ prompt, sessionId, apiKey, signal, onMessage }) {
   const response = await fetch(`${API_URL}/run`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(apiKey && { 'X-Anthropic-Api-Key': apiKey }),
+    },
     body: JSON.stringify({ prompt, session_id: sessionId }),
     signal,
   })
