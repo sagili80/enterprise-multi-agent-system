@@ -4,13 +4,15 @@ Run from the repository root:  uvicorn backend.main:app --reload
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
+import re
 
 import anyio
-from anthropic import AsyncAnthropic
-from fastapi import FastAPI
+from anthropic import Anthropic, AsyncAnthropic
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -27,7 +29,7 @@ REPORT_INSTRUCTION = (
 )
 
 ALLOWED_ORIGINS = [
-    origin.strip()
+    origin.strip().rstrip("/")  # browsers send origins without a trailing slash
     for origin in os.getenv(
         "ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
     ).split(",")
@@ -39,18 +41,27 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "X-Anthropic-Api-Key"],
 )
 
 _provision_lock = asyncio.Lock()
-_resources: dict[str, str] = {}  # lead_id and environment_id, created once per process
-_sessions: set[str] = set()  # sessions this process created; no others are accepted
+# Agents, environments and sessions belong to the API key that created them, so both
+# maps are keyed by owner: a hash of the visitor's key, or "" for the server's own.
+_resources: dict[str, dict[str, str]] = {}  # owner -> lead_id and environment_id
+_sessions: dict[str, str] = {}  # session_id -> owner; no other sessions are accepted
 _busy: set[str] = set()  # sessions with a run in progress
 _async_client: AsyncAnthropic | None = None
 
 
-def get_async_client() -> AsyncAnthropic:
+def owner_of(api_key: str | None) -> str:
+    return hashlib.sha256(api_key.encode()).hexdigest() if api_key else ""
+
+
+def get_async_client(api_key: str | None = None) -> AsyncAnthropic:
+    """Return a new client for a visitor's key, or the shared server client."""
     global _async_client
+    if api_key:
+        return AsyncAnthropic(api_key=api_key)
     if _async_client is None:
         _async_client = AsyncAnthropic()
     return _async_client
@@ -61,20 +72,29 @@ class RunRequest(BaseModel):
     session_id: str | None = None
 
 
-async def new_session() -> str:
-    async with _provision_lock:
-        if "lead_id" not in _resources:
-            lead = await asyncio.to_thread(sdlc_agents.create_sdlc_lead)
-            _resources["lead_id"] = lead.id
-        if "environment_id" not in _resources:
-            env = await asyncio.to_thread(sdlc_agents.create_environment)
-            _resources["environment_id"] = env.id
-    session = await asyncio.to_thread(
-        sdlc_agents.create_session,
-        _resources["lead_id"],
-        _resources["environment_id"],
-    )
-    _sessions.add(session.id)
+async def new_session(api_key: str | None = None) -> str:
+    owner = owner_of(api_key)
+    client = Anthropic(api_key=api_key) if api_key else sdlc_agents.client
+    try:
+        async with _provision_lock:
+            resources = _resources.get(owner, {})
+            if "lead_id" not in resources:
+                lead = await asyncio.to_thread(sdlc_agents.create_sdlc_lead, client=client)
+                resources["lead_id"] = lead.id
+                _resources[owner] = resources  # stored only once the key has worked
+            if "environment_id" not in resources:
+                env = await asyncio.to_thread(sdlc_agents.create_environment, client=client)
+                resources["environment_id"] = env.id
+        session = await asyncio.to_thread(
+            sdlc_agents.create_session,
+            resources["lead_id"],
+            resources["environment_id"],
+            client=client,
+        )
+    finally:
+        if api_key:
+            client.close()
+    _sessions[session.id] = owner
     return session.id
 
 
@@ -118,16 +138,17 @@ def translate(event) -> dict | None:
     return None
 
 
-async def run_events(prompt: str, session_id: str | None):
+async def run_events(prompt: str, session_id: str | None, api_key: str | None = None):
     """Yield UI events for one task, ending with either `done` or `error`."""
     claimed = None
+    client = None
     sent = False
     finished = False
     try:
         if session_id is None:
             yield {"type": "status", "message": "Creating agents and session..."}
-            session_id = await new_session()
-        elif session_id not in _sessions:
+            session_id = await new_session(api_key)
+        elif _sessions.get(session_id) != owner_of(api_key):
             yield {"type": "error", "message": "Unknown session. Start a new session."}
             return
 
@@ -138,7 +159,8 @@ async def run_events(prompt: str, session_id: str | None):
         claimed = session_id
         yield {"type": "session", "session_id": session_id}
 
-        events = get_async_client().beta.sessions.events
+        client = get_async_client(api_key)
+        events = client.beta.sessions.events
         # Open the stream before sending so that no early event is missed.
         async with await events.stream(session_id) as stream:
             await events.send(
@@ -163,7 +185,7 @@ async def run_events(prompt: str, session_id: str | None):
                     open_runs.discard(event.workflow_run_id)
                 elif event.type == "session.status_terminated":
                     finished = True
-                    _sessions.discard(session_id)
+                    _sessions.pop(session_id, None)
                     yield {"type": "error", "message": "The session was terminated."}
                     return
                 elif event.type == "session.status_idle":
@@ -190,11 +212,13 @@ async def run_events(prompt: str, session_id: str | None):
         with anyio.CancelScope(shield=True):
             if sent and not finished:
                 try:
-                    await get_async_client().beta.sessions.events.send(
+                    await client.beta.sessions.events.send(
                         session_id, events=[{"type": "user.interrupt"}]
                     )
                 except Exception:
                     log.exception("Could not interrupt session %s", session_id)
+            if api_key and client:
+                await client.close()
         if claimed:
             _busy.discard(claimed)
 
@@ -205,11 +229,18 @@ def health():
 
 
 @app.post("/run")
-async def run(request: RunRequest):
-    """Run one SDLC task and stream progress as Server-Sent Events."""
+async def run(request: RunRequest, x_anthropic_api_key: str | None = Header(default=None)):
+    """Run one SDLC task and stream progress as Server-Sent Events.
+
+    Uses the X-Anthropic-Api-Key header if given, else the server's own credentials.
+    """
+    api_key = (x_anthropic_api_key or "").strip() or None
+    # Rejected here so a malformed key never reaches an exception message or the log.
+    if api_key and not re.fullmatch(r"[!-~]{1,512}", api_key):
+        raise HTTPException(400, "Malformed API key.")
 
     async def sse():
-        async for message in run_events(request.prompt.strip(), request.session_id):
+        async for message in run_events(request.prompt.strip(), request.session_id, api_key):
             yield f"data: {json.dumps(message)}\n\n"
 
     return StreamingResponse(

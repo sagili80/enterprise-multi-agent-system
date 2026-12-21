@@ -1,5 +1,6 @@
 """API tests. They use a fake client, so they need no API key and cost nothing."""
 
+import asyncio
 import json
 from types import SimpleNamespace as NS
 
@@ -51,6 +52,8 @@ class FakeEvents:
     def __init__(self, events):
         self.events = events
         self.sent = []
+        self.keys = []  # the API key each client was requested with
+        self.closed = 0
 
     async def stream(self, session_id):
         return FakeStream(self.events)
@@ -64,16 +67,25 @@ def api(monkeypatch):
     main._sessions.clear()
     main._busy.clear()
 
-    async def fake_new_session():
-        main._sessions.add("sesn_1")
+    async def fake_new_session(api_key=None):
+        main._sessions["sesn_1"] = main.owner_of(api_key)
         return "sesn_1"
 
     monkeypatch.setattr(main, "new_session", fake_new_session)
 
     def build(events):
         fake = FakeEvents(events)
-        client = NS(beta=NS(sessions=NS(events=fake)))
-        monkeypatch.setattr(main, "get_async_client", lambda: client)
+
+        async def close():
+            fake.closed += 1
+
+        client = NS(beta=NS(sessions=NS(events=fake)), close=close)
+
+        def get_client(api_key=None):
+            fake.keys.append(api_key)
+            return client
+
+        monkeypatch.setattr(main, "get_async_client", get_client)
         return TestClient(main.app), fake
 
     return build
@@ -122,11 +134,70 @@ def test_truncated_stream_is_an_error(api):
 def test_rejects_unknown_and_busy_sessions(api):
     client, fake = api(HAPPY_PATH)
     assert "Unknown session" in run(client, session_id="sesn_other")[-1]["message"]
-    main._sessions.add("sesn_1")
+    main._sessions["sesn_1"] = ""
     main._busy.add("sesn_1")
     assert "already running" in run(client, session_id="sesn_1")[-1]["message"]
     assert "sesn_1" in main._busy  # the rejected request must not release the other run
     assert not fake.sent
+
+
+def test_visitor_key_is_used_and_owns_its_session(api):
+    client, fake = api(HAPPY_PATH)
+    mine = {"X-Anthropic-Api-Key": "sk-ant-mine"}
+    post = lambda headers, **body: client.post("/run", json={"prompt": "Write f", **body}, headers=headers).text
+
+    assert '"done"' in post(mine)
+    assert fake.keys == ["sk-ant-mine"]
+    assert fake.closed == 1
+    assert '"done"' in post(mine, session_id="sesn_1")
+    for other in ({}, {"X-Anthropic-Api-Key": "sk-ant-other"}):
+        assert "Unknown session" in post(other, session_id="sesn_1")
+
+
+def test_without_a_header_the_server_client_is_used(api):
+    client, fake = api(HAPPY_PATH)
+    run(client)
+    assert fake.keys == [None]
+    assert fake.closed == 0  # the shared client stays open
+
+
+def test_rejects_malformed_key_without_echoing_it(api):
+    client, fake = api(HAPPY_PATH)
+    response = client.post("/run", json={"prompt": "x"}, headers={"X-Anthropic-Api-Key": "sk-ant bad"})
+    assert response.status_code == 400
+    assert "sk-ant" not in response.text
+    assert not fake.sent
+
+
+def test_resources_are_created_once_per_key(monkeypatch):
+    main._resources.clear()
+    leads = []
+
+    def create_lead(client):
+        leads.append(client.api_key)
+        return NS(id=f"lead_{len(leads)}")
+
+    monkeypatch.setattr(main.sdlc_agents, "create_sdlc_lead", create_lead)
+    monkeypatch.setattr(main.sdlc_agents, "create_environment", lambda client: NS(id="env"))
+    monkeypatch.setattr(main.sdlc_agents, "create_session", lambda lead, env, client: NS(id=f"s_{lead}"))
+
+    for key in ("sk-a", "sk-a", "sk-b"):
+        asyncio.run(main.new_session(key))
+    assert leads == ["sk-a", "sk-b"]
+    assert main._sessions["s_lead_2"] == main.owner_of("sk-b")
+
+
+def test_cors_allows_the_api_key_header(api):
+    client, _ = api([])
+    response = client.options(
+        "/run",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,x-anthropic-api-key",
+        },
+    )
+    assert response.status_code == 200
 
 
 @pytest.mark.parametrize("prompt", ["", "   "])

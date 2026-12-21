@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { parseSSE } from './api.js'
+import { parseSSE, runTask } from './api.js'
 import { agentStatus, initialState, reducer } from './state.js'
 
 const apply = (actions, state = initialState) => actions.reduce(reducer, state)
@@ -32,4 +32,16 @@ test('appends reports within a turn and replaces them on the next', () => {
   const two = apply([{ type: 'start', prompt: 'q' }], one)
   assert.equal(two.outputs.coding_agent.text, 'a\n\nb')
   assert.equal(apply([report('c')], two).outputs.coding_agent.text, 'c')
+})
+
+test('sends the API key header only when a key is given', async (t) => {
+  const sent = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    sent.push(options.headers)
+    return new Response('')
+  })
+  await runTask({ prompt: 'p', apiKey: 'sk-ant-test', onMessage() {} })
+  await runTask({ prompt: 'p', apiKey: '', onMessage() {} })
+  assert.equal(sent[0]['X-Anthropic-Api-Key'], 'sk-ant-test')
+  assert.ok(!('X-Anthropic-Api-Key' in sent[1]))
 })

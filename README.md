@@ -88,6 +88,8 @@ $env:ANTHROPIC_API_KEY = "sk-ant-..."     # Windows PowerShell
 
 Never hard-code a key in source. The application does not read `.env` files for the key.
 
+Web visitors can instead type their own key into the password field in the header. It is held in page memory only and sent as the `X-Anthropic-Api-Key` request header; the server does not store or log it. Requests without the header use the server's credentials. Each key gets its own agents, environment and sessions, and changing the key starts a new session.
+
 ## Run the web app
 
 Terminal 1, from the repository root:
@@ -160,7 +162,8 @@ npm run build
 
 ## Before deploying beyond your machine
 
-- **No authentication.** Anyone who can reach `/run` can spend your API credits. CORS restricts browsers only. Keep the server bound to `127.0.0.1` (the uvicorn default) until you add authentication and rate limits.
+- **No authentication.** If the server has its own credentials, anyone who can reach `/run` without a key spends your API credits. CORS restricts browsers only. For a public deployment where visitors bring their own key, do not set `ANTHROPIC_API_KEY` (or any other Anthropic credential) on the server. Otherwise add authentication and rate limits.
+- **Use HTTPS.** Visitor keys travel in a request header.
 - **Unrestricted sandbox networking.** `sdlc-sandbox` is created with `networking: unrestricted`. Tighten it before handling sensitive code or data.
 - **No spend cap.** Sessions have no budget. The `multiagent_20261001` type also enables dynamic workflows and inline agents by default, so the lead can start more agents than the three listed.
 - **Single process.** Session bookkeeping is in memory. Run one worker; after a restart, start a new session.
