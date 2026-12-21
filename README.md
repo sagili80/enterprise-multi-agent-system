@@ -1,106 +1,168 @@
 # Enterprise Multi-Agent System — SDLC Lead
 
-A multi-agent software-development-lifecycle (SDLC) assistant built on the Anthropic Managed Agents (beta) API. An **SDLC Lead** coordinator agent receives your prompt, tells you which specialist it is delegating to, and routes the work to one of three sub-agents: coding, review, or testing.
+A multi-agent software-development-lifecycle (SDLC) assistant built on the Anthropic Managed Agents (beta) API. An **SDLC Lead** coordinator receives your task and delegates to coding, review and testing specialists. Use it from a web console or from the command line.
 
-- **Multi-agent type:** `multiagent_20261001`
-- **Entry point:** `sdlc_agents.py`
-- **Interface:** interactive CLI chat loop with streamed responses
+## Layout
+
+```text
+├── backend/
+│   ├── sdlc_agents.py        Agent definitions and the interactive CLI
+│   ├── main.py               FastAPI server: POST /run, GET /health
+│   ├── requirements.txt
+│   ├── requirements-dev.txt
+│   └── tests/
+├── frontend/                 React + Vite + Tailwind console
+│   └── src/
+└── requirements.txt          Points to backend/requirements.txt
+```
 
 ## Architecture
 
 ```mermaid
-flowchart TD
-    User([User / CLI]) -->|user.message| Lead
+flowchart LR
+    User([User]) --> UI["React console<br/>localhost:5173"]
+    UI -->|"POST /run (CORS)"| API["FastAPI<br/>localhost:8000"]
+    API -->|"Server-Sent Events"| UI
+    CLI([CLI]) --> Core
+    API --> Core["sdlc_agents.py"]
+    Core -->|Anthropic SDK| Lead
 
-    subgraph Session["Cloud session · environment: sdlc-sandbox"]
-        Lead["sdlc_lead<br/>(coordinator · claude-opus-4-6)<br/>multiagent_20261001"]
-        Coder["coding_agent<br/>(claude-sonnet-4-6)<br/>Writes / edits code"]
-        Reviewer["reviewer_agent<br/>(claude-sonnet-4-6)<br/>Bugs, security, improvements"]
-        Tester["testing_agent<br/>(claude-sonnet-4-6)<br/>Writes and runs unit tests"]
-
-        Lead -->|write or edit code| Coder
-        Lead -->|review code| Reviewer
-        Lead -->|write or run tests| Tester
-        Coder -.->|results| Lead
-        Reviewer -.->|findings| Lead
-        Tester -.->|test results| Lead
+    subgraph Cloud["Managed Agents session · environment: sdlc-sandbox"]
+        Lead["sdlc_lead<br/>claude-opus-4-6"]
+        Lead -->|write or edit code| Coder["coding_agent<br/>claude-sonnet-4-6"]
+        Lead -->|review code| Reviewer["reviewer_agent<br/>claude-sonnet-4-6"]
+        Lead -->|write or run tests| Tester["testing_agent<br/>claude-sonnet-4-6"]
     end
-
-    Lead -->|agent.message stream| User
 ```
 
-### Agents
+### What happens on a web request
 
-| Agent | Model | Role |
-|---|---|---|
-| `sdlc_lead` | `claude-opus-4-6` | Coordinator. Routes prompts to the right specialist and announces the delegation. |
-| `coding_agent` | `claude-sonnet-4-6` | Writes clean, documented, production-ready code in any language. |
-| `reviewer_agent` | `claude-sonnet-4-6` | Strict reviewer for bugs, security flaws, and improvements. |
-| `testing_agent` | `claude-sonnet-4-6` | Writes unit and edge-case tests and verifies they pass. |
+```mermaid
+sequenceDiagram
+    participant UI as React console
+    participant API as FastAPI /run
+    participant S as Managed Agents session
+    UI->>API: {prompt, session_id?}
+    Note over API: First run only: create agents and environment
+    API->>S: create session (if no session_id)
+    API->>S: open event stream, then send user.message
+    S-->>API: session.thread_created / thread_status_running
+    API-->>UI: agent_status
+    S-->>API: agent.thread_message_received (specialist report)
+    API-->>UI: report → Code, Review or Tests panel
+    S-->>API: agent.message
+    API-->>UI: lead_message
+    S-->>API: session.status_idle (end_turn)
+    API-->>UI: done
+```
 
-All agents use the `agent_toolset_20260401` toolset. The lead registers the three specialists as `predefined_agents` under `subagents` in its `multiagent` config.
-
-### Runtime flow
-
-1. Create the three specialist agents.
-2. Create `sdlc_lead` with the specialists attached as sub-agents.
-3. Create a cloud environment (`sdlc-sandbox`) and a session bound to the lead.
-4. Loop: send each prompt as a `user.message` event, then stream events back (`agent.message`, `agent.tool_use`, `session.status_idle`). The loop keeps waiting while the session is idle with `wait_for_subagents`.
+All agents use the `agent_toolset_20260401` toolset. The lead registers the three specialists under `multiagent.subagents.predefined_agents` (`multiagent_20261001`).
 
 ## Prerequisites
 
-- Python 3.9 or newer
-- An Anthropic API key with access to the Managed Agents beta (agents, environments, sessions)
-- Network access to the Anthropic API
+- Python 3.10 or newer
+- Node.js 20.19+ or 22.12+
+- Anthropic credentials with access to the Managed Agents beta
 
 ## Setup
 
 ```bash
-# 1. Clone and enter the repo
-git clone <your-repo-url>
-cd enterprise-multi-agent-system
-
-# 2. Create and activate a virtual environment
+# Backend (from the repository root)
 python -m venv .venv
-# Windows (PowerShell):
-.venv\Scripts\Activate.ps1
-# macOS / Linux:
-source .venv/bin/activate
-
-# 3. Install dependencies
+.venv\Scripts\Activate.ps1          # Windows PowerShell
+# source .venv/bin/activate         # macOS / Linux
 pip install -r requirements.txt
 
-# 4. Provide your API key (the SDK reads ANTHROPIC_API_KEY)
-# Windows (PowerShell):
-$env:ANTHROPIC_API_KEY = "sk-ant-..."
-# macOS / Linux:
-export ANTHROPIC_API_KEY="sk-ant-..."
+# Frontend
+cd frontend
+npm install
+cd ..
 ```
 
-Do not hard-code the key in source. If you keep it in a `.env` file, load it into your environment yourself (the script does not read `.env`); `.env` is git-ignored.
-
-## Usage
+Sign in with `ant auth login`, or set `ANTHROPIC_API_KEY` ([`ant` CLI install](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart)):
 
 ```bash
-python sdlc_agents.py
+$env:ANTHROPIC_API_KEY = "sk-ant-..."     # Windows PowerShell
+# export ANTHROPIC_API_KEY="sk-ant-..."   # macOS / Linux
 ```
 
-The script provisions the agents, environment, and session, then opens a prompt:
+Never hard-code a key in source. The application does not read `.env` files for the key.
 
-```text
-You: Write a Python function that validates an email address
-[Lead is calling: ...]
+## Run the web app
 
-You: Review that function for security issues
-You: Write unit tests for it
-You: exit
+Terminal 1, from the repository root:
+
+```bash
+uvicorn backend.main:app --port 8000
 ```
 
-Type `exit` or `quit` to end the session.
+Terminal 2:
 
-## Notes and limitations
+```bash
+cd frontend
+npm run dev
+```
 
-- **Resources are created on every run.** Each launch creates new agents, a new environment, and a new session; nothing is reused or cleaned up. Delete unused resources periodically.
-- **Unrestricted networking.** The `sdlc-sandbox` environment is created with `networking: unrestricted`. Tighten this before using it with sensitive code or data.
-- **Beta API.** The `client.beta.*` surface and the `multiagent_20261001` / `agent_toolset_20260401` identifiers may change. Pin your SDK version accordingly.
-- **No error handling or retries** are implemented in the CLI loop.
+Open <http://localhost:5173>, describe a task and press **Run task** (or Ctrl/Cmd+Enter).
+
+- The three status cards show each specialist as idle, delegated, running, done, blocked or stopped.
+- Each specialist's report appears in its own panel. The lead's replies and an activity log are below.
+- Follow-up tasks reuse the same session, so "now review it" works. **New session** starts over.
+- **Stop** closes the request, and the server sends `user.interrupt` to the session.
+
+| Setting | Where | Default |
+|---|---|---|
+| `ALLOWED_ORIGINS` | backend environment, comma-separated | `http://localhost:5173,http://127.0.0.1:5173` |
+| `VITE_API_URL` | `frontend/.env.local` (see `.env.example`) | `http://127.0.0.1:8000` |
+
+## Run the CLI
+
+```bash
+python backend/sdlc_agents.py
+```
+
+Type a task at the `You:` prompt; type `exit` or `quit` to stop.
+
+## API
+
+`POST /run` with `{"prompt": "...", "session_id": "optional"}` returns `text/event-stream`. Each `data:` line is one JSON object:
+
+| `type` | Fields | Meaning |
+|---|---|---|
+| `status` | `message` | Provisioning progress |
+| `session` | `session_id` | Pass this back for follow-up tasks |
+| `agent_status` | `agent`, `thread_id`, `status` | Specialist thread state |
+| `delegation` | `agent`, `text` | Task the lead sent |
+| `report` | `agent`, `text` | Specialist's reply |
+| `lead_message` | `text` | Lead's reply |
+| `tool` | `name` | Built-in tool call |
+| `warning` | `message` | Session error that does not end the run |
+| `done` / `error` | `message` on `error` | Final event |
+
+```bash
+curl -N -X POST http://127.0.0.1:8000/run -H "Content-Type: application/json" -d '{"prompt":"Write a FizzBuzz in Python"}'
+```
+
+The server appends one sentence to each web prompt, asking specialists to put their complete output in their reports. That is what fills the panels. CLI prompts are sent unchanged.
+
+## Tests
+
+No API key is needed.
+
+```bash
+pip install -r backend/requirements-dev.txt
+pytest backend
+
+cd frontend
+npm test
+npm run build
+```
+
+## Before deploying beyond your machine
+
+- **No authentication.** Anyone who can reach `/run` can spend your API credits. CORS restricts browsers only. Keep the server bound to `127.0.0.1` (the uvicorn default) until you add authentication and rate limits.
+- **Unrestricted sandbox networking.** `sdlc-sandbox` is created with `networking: unrestricted`. Tighten it before handling sensitive code or data.
+- **No spend cap.** Sessions have no budget. The `multiagent_20261001` type also enables dynamic workflows and inline agents by default, so the lead can start more agents than the three listed.
+- **Single process.** Session bookkeeping is in memory. Run one worker; after a restart, start a new session.
+- **Resources accumulate.** Each server process (on its first task) and each CLI launch creates new agents and an environment. Nothing is deleted automatically.
+- **Beta API.** Event and type identifiers may change.
